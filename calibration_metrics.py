@@ -21,11 +21,11 @@ import numpy as np
 from matplotlib.gridspec import GridSpec, SubplotSpec
 
 from calibrate_april_tag import (
-    CALIBRATION_DETECTIONS_PATH,
     STAGE_DISTANCE_RANGES_M,
     STAGE_ORIENTATIONS,
     STAGES,
     is_frame_in_stage,
+    latest_calibration_detections_path,
 )
 from calibration_types import (
     CalibrationResult,
@@ -427,8 +427,9 @@ def main() -> None:
     parser.add_argument(
         "--detections",
         type=Path,
-        default=CALIBRATION_DETECTIONS_PATH,
-        help="Path to calibration_detections.npz.",
+        default=None,
+        help="Path to calibration_detections.npz (default: most recent run in "
+        "results/camera_calibration/).",
     )
     parser.add_argument(
         "--output",
@@ -439,9 +440,15 @@ def main() -> None:
     parser.add_argument(
         "--overwrite-yaml",
         action="store_true",
-        help=f"Overwrite {CALIBRATION_YAML_PATH} with the stored calibration.",
+        help=f"Promote this run: overwrite the active {CALIBRATION_YAML_PATH} with its calibration.",
     )
     args = parser.parse_args()
+
+    if args.detections is None:
+        args.detections = latest_calibration_detections_path()
+        if args.detections is None:
+            parser.error("No calibration runs found in results/camera_calibration/.")
+        print(f"Using detections from {args.detections}")
 
     if args.output is None:
         args.output = args.detections.with_suffix(".png")

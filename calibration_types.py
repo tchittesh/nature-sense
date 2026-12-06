@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import numpy as np
 import yaml
 
-from constants import CALIBRATION_YAML_PATH
+from constants import CALIBRATION_YAML_PATH, EXTRINSIC_CALIBRATION_YAML_PATH
 
 
 @dataclass
@@ -81,15 +82,15 @@ class CalibrationResult:
         """Get camera matrix and distortion coefficients for OpenCV functions."""
         return self.camera_matrix.to_matrix(), self.distortion.to_array()
 
-    def save(self) -> None:
-        """Save calibration to YAML file at CALIBRATION_YAML_PATH."""
-        with open(CALIBRATION_YAML_PATH, "w") as f:
+    def save(self, path: Path = CALIBRATION_YAML_PATH) -> None:
+        """Save calibration to a YAML file (default: the active CALIBRATION_YAML_PATH)."""
+        with open(path, "w") as f:
             yaml.dump(asdict(self), f)
 
     @classmethod
-    def load(cls) -> CalibrationResult:
-        """Load camera calibration from YAML file at CALIBRATION_YAML_PATH."""
-        with open(CALIBRATION_YAML_PATH) as f:
+    def load(cls, path: Path = CALIBRATION_YAML_PATH) -> CalibrationResult:
+        """Load camera calibration from a YAML file (default: the active CALIBRATION_YAML_PATH)."""
+        with open(path) as f:
             data = yaml.safe_load(f)
 
         return cls(
@@ -97,4 +98,64 @@ class CalibrationResult:
             distortion=DistortionCoefficients(**data["distortion"]),
             image_size=ImageSize(**data["image_size"]),
             rms_error_pixels=data["rms_error_pixels"],
+        )
+
+
+@dataclass
+class SpeakerPosition:
+    """3D position of a speaker in the calibration board frame (meters)."""
+
+    x: float
+    y: float
+    z: float
+
+    def to_array(self) -> np.ndarray:
+        """Convert to [x, y, z] array."""
+        return np.array([self.x, self.y, self.z], dtype=np.float64)
+
+    @classmethod
+    def from_array(cls, array: np.ndarray) -> SpeakerPosition:
+        """Create from [x, y, z] array."""
+        return cls(x=float(array[0]), y=float(array[1]), z=float(array[2]))
+
+
+@dataclass
+class ExtrinsicCalibrationResult:
+    """Mic-to-camera extrinsic calibration result.
+
+    Stores the rigid transform mic_origin_T_camera_origin, the estimated
+    speaker positions on the calibration board, and fit quality metrics.
+    """
+
+    mic_origin_T_camera_origin: list[list[float]]
+    speaker_positions: list[SpeakerPosition]
+    rms_tdoa_residual_seconds: float
+    num_chirps_used: int
+
+    def get_transform_matrix(self) -> np.ndarray:
+        """Get the 4x4 transform matrix as a numpy array."""
+        return np.array(self.mic_origin_T_camera_origin, dtype=np.float64)
+
+    def save(self) -> None:
+        """Save extrinsic calibration to YAML file."""
+        data = {
+            "mic_origin_T_camera_origin": self.mic_origin_T_camera_origin,
+            "speaker_positions": [asdict(sp) for sp in self.speaker_positions],
+            "rms_tdoa_residual_seconds": self.rms_tdoa_residual_seconds,
+            "num_chirps_used": self.num_chirps_used,
+        }
+        with open(EXTRINSIC_CALIBRATION_YAML_PATH, "w") as f:
+            yaml.dump(data, f)
+
+    @classmethod
+    def load(cls) -> ExtrinsicCalibrationResult:
+        """Load extrinsic calibration from YAML file."""
+        with open(EXTRINSIC_CALIBRATION_YAML_PATH) as f:
+            data = yaml.safe_load(f)
+
+        return cls(
+            mic_origin_T_camera_origin=data["mic_origin_T_camera_origin"],
+            speaker_positions=[SpeakerPosition(**sp) for sp in data["speaker_positions"]],
+            rms_tdoa_residual_seconds=data["rms_tdoa_residual_seconds"],
+            num_chirps_used=data["num_chirps_used"],
         )

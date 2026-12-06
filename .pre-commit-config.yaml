@@ -24,7 +24,27 @@ repos:
     hooks:
       - id: mypy
         args: ["--ignore-missing-imports", "--check-untyped-defs"]
+        # pico/ is MicroPython; it's type-checked by mypy-pico below instead.
+        exclude: ^pico/
         additional_dependencies:
           - numpy==2.2.6
           - types-PyYAML
           - types-tqdm
+
+  - repo: local
+    hooks:
+      # Type-check the Pico W firmware against MicroPython stubs rather than
+      # CPython's stdlib (which lacks e.g. time.sleep_ms). The stubs package
+      # installs a MicroPython typeshed (stdlib/) into the hook env's
+      # site-packages, so point --custom-typeshed-dir there.
+      - id: mypy-pico
+        name: mypy (pico, MicroPython stubs)
+        language: python
+        files: ^pico/.*\.py$
+        additional_dependencies:
+          - mypy==1.13.0
+          - micropython-rp2-rpi_pico_w-stubs==1.29.0.post1
+        entry: >-
+          python -c "import site, sys; from mypy.main import main;
+          main(args=['--check-untyped-defs', '--custom-typeshed-dir',
+          site.getsitepackages()[0], *sys.argv[1:]])"

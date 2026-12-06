@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +14,26 @@ from calibration_types import (
     DistortionCoefficients,
     ImageSize,
 )
-from constants import CALIBRATION_YAML_PATH, CAMERA_INDEX
+from constants import (
+    CALIBRATION_DETECTIONS_FILENAME,
+    CALIBRATION_YAML_PATH,
+    CAMERA_CALIBRATION_RESULTS_DIR,
+    CAMERA_INDEX,
+)
 
-CALIBRATION_DETECTIONS_PATH = CALIBRATION_YAML_PATH.with_name("calibration_detections.npz")
-"""Where to dump raw AprilTag detections + calibration result for future metrics."""
+
+def new_calibration_run_dir() -> Path:
+    """Create a fresh timestamped directory for one calibration run's outputs."""
+    run_dir = CAMERA_CALIBRATION_RESULTS_DIR / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def latest_calibration_detections_path() -> Path | None:
+    """Return the detections file from the most recent calibration run, if any."""
+    candidates = sorted(CAMERA_CALIBRATION_RESULTS_DIR.glob(f"*/{CALIBRATION_DETECTIONS_FILENAME}"))
+    return candidates[-1] if candidates else None
+
 
 # ── Board geometry (from camera_calibration_board.py) ─────────────────────────
 
@@ -994,10 +1011,13 @@ def main() -> None:
                     rms_error_pixels=rms,
                 )
                 print(f"Calibration complete! RMS error: {rms:.3f} pixels")
-                calibration.save()
-                print(f"Saved calibration to {CALIBRATION_YAML_PATH}")
+                run_dir = new_calibration_run_dir()
+                run_calibration_path = run_dir / CALIBRATION_YAML_PATH.name
+                calibration.save(run_calibration_path)
+                print(f"Saved calibration to {run_calibration_path}")
+                detections_path = run_dir / CALIBRATION_DETECTIONS_FILENAME
                 save_detections(
-                    CALIBRATION_DETECTIONS_PATH,
+                    detections_path,
                     all_object_points,
                     all_image_points,
                     (width, height),
@@ -1005,7 +1025,12 @@ def main() -> None:
                     dist_coeffs,
                     rms,
                 )
-                print(f"Saved detections to {CALIBRATION_DETECTIONS_PATH}")
+                print(f"Saved detections to {detections_path}")
+                print(
+                    f"Active calibration ({CALIBRATION_YAML_PATH}) is unchanged. Review with\n"
+                    f"  python calibration_metrics.py --detections {detections_path}\n"
+                    f"and promote with --overwrite-yaml if it looks good."
+                )
 
             elif key == ord("u") and calibration is not None:
                 show_undistorted = not show_undistorted
