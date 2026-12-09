@@ -1,322 +1,271 @@
+"""Beamform a whole recorded session onto the camera image.
+
+Slides a window over the session's 16-channel audio and, at a fixed rate,
+runs delay-and-sum or SRP-PHAT (image_beamforming.py) over an image-space grid
+built from the camera intrinsics (calibration.yaml) and the mic↔camera
+extrinsic (extrinsic_calibration.yaml), so every map is in video pixels.
+
+Outputs (in the session directory):
+- beamforming_results.npz: times_s, intensity (frames, rows, cols, [0, 1]),
+  peak_pixels (frames, 2), peak_values, grid pixels, and the settings used.
+- visualization.mp4 (--visualize): the stitched output.mp4 with the heatmap
+  and peak crosshair overlaid, interpolated between beamforming samples.
+
+Timing: audio time comes from the audio.h5 sample rate (sync.csv rates are
+unreliable, see record.py). The overlay assumes, like stitch.py, that frame 0
+of output.mp4 coincides with audio sample 0.
+
+Usage:
+    conda run -n nature_sense python reprocess.py <session_dir> [--method srp_phat|das] \
+        [--f-low 1000] [--f-high 8000] [--rate-hz 10] [--visualize]
 """
-Reprocess recorded session data through the beamforming pipeline.
-"""
+
+from __future__ import annotations
 
 import argparse
-import csv
-import sys
+import json
+import subprocess
+import tempfile
 from pathlib import Path
 
-import acoular as ac
 import cv2
+import h5py
 import numpy as np
 from tqdm import tqdm
 
-from constants import (
-    BEAMFORMING_FREQUENCY_HZ,
-    BEAMFORMING_INCREMENT_M,
-    BEAMFORMING_XMAX_M,
-    BEAMFORMING_XMIN_M,
-    BEAMFORMING_YMAX_M,
-    BEAMFORMING_YMIN_M,
-    BEAMFORMING_Z_M,
-    MIC_GEOMETRY_PATH,
+from calibration_types import CalibrationResult, ExtrinsicCalibrationResult
+from constants import BEAMFORMING_Z_M
+from image_beamforming import (
+    CSM_SEGMENT_SAMPLES,
+    BeamformingMethod,
+    ImageGrid,
+    beamform_map,
+    build_image_grid,
+    cross_spectral_matrix,
+    image_result_from_response,
+    load_mic_positions,
+    steering_vectors,
 )
 from session import SessionFiles
 
-
-def parse_sync_csv(sync_path):
-    """Parse sync.csv and extract metadata and frame timestamps.
-
-    Args:
-        sync_path: Path to the sync.csv file.
-
-    Returns:
-        Tuple of (metadata dict, list of (frame_idx, timestamp) tuples).
-    """
-    metadata = {}
-    frame_timestamps = []
-
-    with open(sync_path) as f:
-        reader = csv.reader(f)
-        for row in reader:
-            if not row:
-                continue
-            if row[0].startswith("# "):
-                # Metadata row
-                key = row[0][2:]  # Remove '# ' prefix
-                if len(row) > 1:
-                    metadata[key] = row[1]
-            elif row[0] == "frame_idx":
-                # Header row, skip
-                continue
-            else:
-                # Frame timestamp row
-                frame_idx = int(row[0])
-                timestamp = float(row[1])
-                frame_timestamps.append((frame_idx, timestamp))
-
-    return metadata, frame_timestamps
+DEFAULT_F_LOW_HZ = 1000.0
+"""Below ~1 kHz the UMA-16's lobe covers most of the frame."""
+DEFAULT_F_HIGH_HZ = 8000.0
+DEFAULT_RATE_HZ = 10.0
+DEFAULT_WINDOW_S = 0.2
+DEFAULT_GRID_STEP_PX = 30
+"""64×36 grid on 1920×1080; maps are upsampled for display."""
+OVERLAY_MAX_ALPHA = 0.7
 
 
-def _create_visualization_video(
-    video_path,
-    heatmaps,
-    frame_timestamps,
-    start_timestamp,
-    sample_rate,
-    num_per_average,
-    output_path,
-):
-    """Create a video with beamforming heatmap and max point overlaid.
-
-    Maps video frames to beamforming frames using timestamps.
-
-    Args:
-        video_path: Path to input video file.
-        heatmaps: List of 2D beamforming heatmap arrays.
-        frame_timestamps: List of (frame_idx, timestamp) tuples.
-        start_timestamp: Recording start timestamp.
-        sample_rate: Audio sample rate in Hz.
-        num_per_average: Number of samples averaged per beamforming frame.
-        output_path: Path for output visualization video.
-    """
-    print("\nGenerating visualization video...")
-
-    # Calculate time per beamforming frame
-    # TimeAverage with num_per_average=N outputs 1 sample per N input audio samples
-    # So each beamforming frame represents num_per_average/sample_rate seconds of audio
-    time_per_bf_frame = num_per_average / sample_rate
-    print(
-        f"  Beamforming frame rate: {1/time_per_bf_frame:.1f} Hz ({time_per_bf_frame*1000:.2f} ms per frame)"
-    )
-
-    # Open input video
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        print(f"Error: Could not open video {video_path}")
-        return
-
-    # Get video properties
-    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    # Create output video writer
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    out = cv2.VideoWriter(str(output_path), fourcc, fps, (frame_width, frame_height))
-
-    # Build timestamp lookup from frame_timestamps
-    frame_to_timestamp = {idx: ts for idx, ts in frame_timestamps}
-
-    # Find global min/max for consistent colormap
-    all_levels = np.concatenate(heatmaps)
-    level_min = np.percentile(all_levels, 5)
-    level_max = np.percentile(all_levels, 99)
-
-    # Calculate expected duration coverage
-    total_bf_duration = len(heatmaps) * time_per_bf_frame
-    print(f"  Beamforming covers {total_bf_duration:.2f}s ({len(heatmaps)} frames)")
-    print(
-        f"  Video has {total_frames} frames at {frame_width}x{frame_height}, {fps:.1f} fps ({total_frames/fps:.2f}s)"
-    )
-
-    frame_idx = 0
-    last_bf_idx = 0  # Track last used beamforming frame for interpolation
-
-    with tqdm(total=total_frames, desc="Rendering video") as pbar:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            # Get timestamp for this video frame
-            bf_idx = last_bf_idx  # Default to last known if missing
-            if frame_idx in frame_to_timestamp:
-                video_timestamp = frame_to_timestamp[frame_idx]
-                elapsed = video_timestamp - start_timestamp
-
-                # Map to beamforming frame index
-                bf_idx = int(elapsed / time_per_bf_frame)
-                bf_idx = max(0, min(bf_idx, len(heatmaps) - 1))
-                last_bf_idx = bf_idx
-
-            # Get heatmap and result for this frame
-            heatmap = heatmaps[bf_idx]
-
-            # Normalize heatmap to 0-255
-            heatmap_norm = np.clip((heatmap - level_min) / (level_max - level_min), 0, 1)
-            heatmap_uint8 = (heatmap_norm * 255).astype(np.uint8)
-
-            # Apply colormap (jet)
-            heatmap_color = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
-
-            # Resize heatmap to match video frame
-            heatmap_resized = cv2.resize(
-                heatmap_color, (frame_width, frame_height), interpolation=cv2.INTER_NEAREST
-            )
-
-            # Blend heatmap with video frame
-            alpha = 0.4
-            frame = cv2.addWeighted(frame, 1 - alpha, heatmap_resized, alpha, 0)
-
-            # Map from world coords to normalized [0,1]
-            max_idx = np.argmax(heatmap)
-            row, col = np.unravel_index(max_idx, heatmap.shape)
-            num_rows, num_cols = heatmap.shape
-            x_norm = col / num_cols
-            y_norm = row / num_rows
-
-            # Map to pixel coords (flip y for image coordinates)
-            px = int(x_norm * frame_width)
-            py = int(y_norm * frame_height)
-
-            # Draw crosshair at max point
-            cv2.circle(frame, (px, py), 10, (0, 255, 0), 2)
-            cv2.line(frame, (px - 15, py), (px + 15, py), (0, 255, 0), 2)
-            cv2.line(frame, (px, py - 15), (px, py + 15), (0, 255, 0), 2)
-
-            out.write(frame)
-            frame_idx += 1
-            pbar.update(1)
-
-    cap.release()
-    out.release()
-
-    print(f"Visualization saved to: {output_path}")
-
-
-def reprocess(session_dir, output_path=None, visualize=False):
-    """
-    Reprocess a session directory through the beamforming pipeline.
-
-    Args:
-        session_dir: Path to session directory (contains audio.h5, video.mp4, sync.csv)
-        output_path: Path for output NPY file (optional, auto-generated if not provided)
-        visualize: If True, generate a video with heatmap overlay
-
-    Returns:
-        List of result dictionaries with keys: time_idx, x, y, level
-    """
-    session = SessionFiles(session_dir)
-
-    # Verify session directory structure
-    if not session.audio.exists():
-        raise FileNotFoundError(f"Audio file not found: {session.audio}")
-    if not session.sync.exists():
-        raise FileNotFoundError(f"Sync file not found: {session.sync}")
-    if visualize and not session.video.exists():
-        raise FileNotFoundError(f"Video file not found: {session.video}")
-
-    # Parse sync data
-    metadata, frame_timestamps = parse_sync_csv(session.sync)
-    start_timestamp = float(metadata.get("start_timestamp", 0))
-    sample_rate = float(
-        metadata.get("measured_sample_rate", metadata.get("nominal_sample_rate", 48000))
-    )
-
-    print(f"Session: {session.name}")
-    print(f"Audio: {session.audio}")
-    print(f"Frequency: {BEAMFORMING_FREQUENCY_HZ} Hz")
-    print(f"Z distance: {BEAMFORMING_Z_M} m")
-    print(
-        f"Grid: x=[{BEAMFORMING_XMIN_M}, {BEAMFORMING_XMAX_M}], y=[{BEAMFORMING_YMIN_M}, {BEAMFORMING_YMAX_M}], increment={BEAMFORMING_INCREMENT_M}"
-    )
-    print(f"Sample rate: {sample_rate:.2f} Hz")
-
-    # Calculate grid dimensions
-    grid_dim = (
-        int((BEAMFORMING_XMAX_M - BEAMFORMING_XMIN_M) / BEAMFORMING_INCREMENT_M + 1),
-        int((BEAMFORMING_YMAX_M - BEAMFORMING_YMIN_M) / BEAMFORMING_INCREMENT_M + 1),
-    )
-
-    # Set up acoular pipeline
-    mic_geometry = ac.MicGeom(file=MIC_GEOMETRY_PATH)
-    ts = ac.TimeSamples(file=str(session.audio))
-
-    print(f"Audio samples: {ts.num_samples}")
-    print(f"Audio duration: {ts.num_samples / ts.sample_freq:.2f} s")
-
-    # Beamforming grid
-    grid = ac.RectGrid(
-        x_min=BEAMFORMING_XMIN_M,
-        x_max=BEAMFORMING_XMAX_M,
-        y_min=BEAMFORMING_YMIN_M,
-        y_max=BEAMFORMING_YMAX_M,
-        z=BEAMFORMING_Z_M,
-        increment=BEAMFORMING_INCREMENT_M,
-    )
-
-    # Steering vector
-    steer = ac.SteeringVector(env=ac.Environment(c=343), grid=grid, mics=mic_geometry)
-
-    # Processing pipeline
-    bf = ac.BeamformerTime(source=ts, steer=steer)
-    filt = ac.FiltOctave(source=bf, band=BEAMFORMING_FREQUENCY_HZ, fraction="Third octave")
-    power = ac.TimePower(source=filt)
-    bf_out = ac.Average(source=power, num_per_average=512)
-
-    # Process and collect results
-    heatmaps = []
-    for res in tqdm(bf_out.result(num=1), desc="Running beamforming"):
-        res = ac.L_p(res)
-        res = res.reshape(grid_dim)
-        res = np.transpose(res)
-        res = res[::-1, ::-1]
-        heatmaps.append(res)
-
-    # Save heatmaps as numpy array
-    if output_path is None:
-        output_path = session.beamforming_results
-
-    heatmaps_array = np.stack(heatmaps)
-    np.save(output_path, heatmaps_array)
-
-    print(f"\nHeatmaps saved to: {output_path}")
-    print(f"Shape: {heatmaps_array.shape} (frames, height, width)")
-
-    # Generate visualization video if requested
-    if visualize:
-        _create_visualization_video(
-            video_path=session.video,
-            heatmaps=heatmaps_array,
-            frame_timestamps=frame_timestamps,
-            start_timestamp=start_timestamp,
-            sample_rate=sample_rate,
-            num_per_average=512,  # Must match the num_per_average used in TimeAverage above
-            output_path=session.visualization,
+def beamform_session(
+    session: SessionFiles,
+    grid: ImageGrid,
+    method: BeamformingMethod,
+    f_low_hz: float,
+    f_high_hz: float,
+    rate_hz: float,
+    window_s: float,
+) -> dict[str, np.ndarray]:
+    """Beamform windows centered every 1/rate_hz seconds over the whole recording."""
+    mic_positions = load_mic_positions()
+    num_mics = mic_positions.shape[0]
+    with h5py.File(session.audio, "r") as audio_file:
+        time_data = audio_file["time_data"]
+        sample_rate = float(time_data.attrs["sample_freq"])
+        num_samples = time_data.shape[0]
+        window_samples = max(int(round(window_s * sample_rate)), CSM_SEGMENT_SAMPLES)
+        duration_s = num_samples / sample_rate
+        times_s = np.arange(0.0, duration_s, 1.0 / rate_hz)
+        print(
+            f"Audio: {duration_s:.1f} s at {sample_rate:g} Hz, {len(times_s)} windows of {window_samples} samples"
         )
 
+        steering: np.ndarray | None = None
+        num_bins = 0
+        intensities, peak_pixels, peak_values = [], [], []
+        for time_s in tqdm(times_s, desc=f"Beamforming ({method})"):
+            center = int(round(time_s * sample_rate))
+            start = int(
+                np.clip(center - window_samples // 2, 0, max(num_samples - window_samples, 0))
+            )
+            segment = time_data[start : start + window_samples]
+            frequencies, csm = cross_spectral_matrix(segment, sample_rate, f_low_hz, f_high_hz)
+            if steering is None:
+                # Every full-length window has the same STFT bins, so steer once.
+                steering = steering_vectors(frequencies, grid.points_mic, mic_positions)
+                num_bins = len(frequencies)
+            response = beamform_map(
+                csm, frequencies, grid.points_mic, mic_positions, method, steering=steering
+            )
+            result = image_result_from_response(response, grid, method, num_mics, num_bins)
+            intensities.append(result.intensity.astype(np.float32))
+            peak_pixels.append(result.peak_pixel)
+            peak_values.append(result.peak_value)
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Reprocess session data through the beamforming pipeline"
+    return {
+        "times_s": times_s,
+        "intensity": np.stack(intensities),
+        "peak_pixels": np.array(peak_pixels),
+        "peak_values": np.array(peak_values),
+        "grid_pixels": grid.pixels.reshape(grid.rows, grid.cols, 2),
+        "image_size": np.array([grid.image_width, grid.image_height]),
+    }
+
+
+def interpolate_intensity(times_s: np.ndarray, intensity: np.ndarray, time_s: float) -> np.ndarray:
+    """Linear interpolation between the two beamforming samples around time_s."""
+    after = int(np.clip(np.searchsorted(times_s, time_s), 1, len(times_s) - 1))
+    before = after - 1
+    weight = float(
+        np.clip((time_s - times_s[before]) / (times_s[after] - times_s[before]), 0.0, 1.0)
     )
-    parser.add_argument("session_dir", help="Path to session directory")
-    parser.add_argument("--output", "-o", help="Output .npy file path")
+    return (1 - weight) * intensity[before] + weight * intensity[after]
+
+
+def render_visualization(
+    session: SessionFiles,
+    results: dict[str, np.ndarray],
+    method: BeamformingMethod,
+    f_low_hz: float,
+    f_high_hz: float,
+) -> None:
+    """Overlay the beamforming maps on the stitched video (output.mp4), keeping its audio."""
+    if not session.output.exists():
+        raise FileNotFoundError(f"{session.output} not found; run stitch.py first")
+    capture = cv2.VideoCapture(str(session.output))
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    frame_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    times_s, intensity = results["times_s"], results["intensity"]
+    image_width, image_height = (float(v) for v in results["image_size"])
+    scale_x, scale_y = frame_width / image_width, frame_height / image_height
+    method_name = "SRP-PHAT" if method == "srp_phat" else "Delay-and-sum"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        silent_path = Path(tmp) / "silent.mp4"
+        writer = cv2.VideoWriter(
+            str(silent_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (frame_width, frame_height)
+        )
+        for frame_index in tqdm(range(total_frames), desc="Rendering video"):
+            ok, frame = capture.read()
+            if not ok:
+                break
+            time_s = frame_index / fps
+            frame_intensity = cv2.resize(
+                interpolate_intensity(times_s, intensity, time_s),
+                (frame_width, frame_height),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            frame_intensity = np.clip(frame_intensity, 0.0, 1.0)
+            colors = cv2.applyColorMap((frame_intensity * 255).astype(np.uint8), cv2.COLORMAP_JET)
+            alpha = (OVERLAY_MAX_ALPHA * frame_intensity**2)[:, :, None]
+            frame = (frame * (1 - alpha) + colors * alpha).astype(np.uint8)
+
+            nearest = int(np.argmin(np.abs(times_s - time_s)))
+            peak_x = int(results["peak_pixels"][nearest, 0] * scale_x)
+            peak_y = int(results["peak_pixels"][nearest, 1] * scale_y)
+            cv2.circle(frame, (peak_x, peak_y), 12, (0, 255, 0), 2, cv2.LINE_AA)
+            cv2.line(
+                frame, (peak_x - 18, peak_y), (peak_x + 18, peak_y), (0, 255, 0), 2, cv2.LINE_AA
+            )
+            cv2.line(
+                frame, (peak_x, peak_y - 18), (peak_x, peak_y + 18), (0, 255, 0), 2, cv2.LINE_AA
+            )
+            label = f"{method_name} {f_low_hz:.0f}-{f_high_hz:.0f} Hz   t = {time_s:6.2f} s"
+            cv2.putText(
+                frame, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 5, cv2.LINE_AA
+            )
+            cv2.putText(
+                frame,
+                label,
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.0,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            writer.write(frame)
+        writer.release()
+        capture.release()
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(silent_path), "-i", str(session.output),
+                "-map", "0:v", "-map", "1:a?",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "copy", "-movflags", "+faststart", "-shortest",
+                str(session.visualization),
+            ],
+            check=True,
+        )  # fmt: skip
+    print(f"Visualization saved to {session.visualization}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("session_dir", type=Path, help="Session directory (audio.h5, output.mp4)")
+    parser.add_argument("--method", choices=["srp_phat", "das"], default="srp_phat")
+    parser.add_argument("--f-low", type=float, default=DEFAULT_F_LOW_HZ, help="Band low edge (Hz)")
     parser.add_argument(
-        "--visualize",
-        "-v",
-        action="store_true",
-        help="Generate visualization video with heatmap overlay",
+        "--f-high", type=float, default=DEFAULT_F_HIGH_HZ, help="Band high edge (Hz)"
     )
-
+    parser.add_argument(
+        "--rate-hz", type=float, default=DEFAULT_RATE_HZ, help="Beamforming samples per second"
+    )
+    parser.add_argument(
+        "--window-s", type=float, default=DEFAULT_WINDOW_S, help="Audio window per sample (s)"
+    )
+    parser.add_argument(
+        "--distance-m",
+        type=float,
+        default=BEAMFORMING_Z_M,
+        help="Focus distance along each pixel ray (m)",
+    )
+    parser.add_argument("--grid-step-px", type=int, default=DEFAULT_GRID_STEP_PX)
+    parser.add_argument(
+        "--output", "-o", type=Path, default=None, help="Results .npz (default: session dir)"
+    )
+    parser.add_argument(
+        "--visualize", "-v", action="store_true", help="Also render visualization.mp4"
+    )
     args = parser.parse_args()
 
-    session_dir = Path(args.session_dir)
-    if not session_dir.exists():
-        print(f"Error: Session directory not found: {session_dir}")
-        sys.exit(1)
-    if not session_dir.is_dir():
-        print(f"Error: Not a directory: {session_dir}")
-        sys.exit(1)
-
-    reprocess(
-        session_dir,
-        output_path=args.output,
-        visualize=args.visualize,
+    session = SessionFiles(args.session_dir)
+    if not session.audio.exists():
+        raise SystemExit(f"Audio file not found: {session.audio}")
+    method: BeamformingMethod = args.method
+    grid = build_image_grid(
+        CalibrationResult.load(),
+        ExtrinsicCalibrationResult.load(),
+        args.distance_m,
+        step_px=args.grid_step_px,
     )
+    print(
+        f"Session {session.name}: {method}, {args.f_low:g}-{args.f_high:g} Hz, {grid.cols}x{grid.rows} grid"
+    )
+    results = beamform_session(
+        session, grid, method, args.f_low, args.f_high, args.rate_hz, args.window_s
+    )
+
+    output_path = args.output or session.beamforming_results
+    settings = {
+        "method": method,
+        "f_low_hz": args.f_low,
+        "f_high_hz": args.f_high,
+        "rate_hz": args.rate_hz,
+        "window_s": args.window_s,
+        "distance_m": args.distance_m,
+    }
+    arrays = {**results, "settings": np.array(json.dumps(settings))}
+    # numpy's stub types **kwds as overlapping its allow_pickle flag; all values here are arrays.
+    np.savez_compressed(output_path, **arrays)  # type: ignore[arg-type]
+    print(f"Results saved to {output_path} ({results['intensity'].shape[0]} maps)")
+
+    if args.visualize:
+        render_visualization(session, results, method, args.f_low, args.f_high)
 
 
 if __name__ == "__main__":

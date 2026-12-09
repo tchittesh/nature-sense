@@ -18,7 +18,6 @@ import itertools
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from xml.etree import ElementTree
 
 import cv2
 import h5py
@@ -36,7 +35,8 @@ from calibration_types import (
     ExtrinsicCalibrationResult,
     SpeakerPosition,
 )
-from constants import EXTRINSIC_CALIBRATION_YAML_PATH, MIC_GEOMETRY_PATH, SPEED_OF_SOUND_M_S
+from constants import EXTRINSIC_CALIBRATION_YAML_PATH, SPEED_OF_SOUND_M_S
+from image_beamforming import load_mic_positions
 from session import SessionFiles
 
 # ── Chirp parameters (must match pico/main.py) ──────────────────────────────
@@ -59,27 +59,6 @@ SEARCH_HALF_WINDOW_S = 0.15
 
 BOARD_CENTER_M = 0.24
 INITIAL_SPEAKER_Z_M = 0.02
-
-
-# ── Microphone geometry ─────────────────────────────────────────────────────
-
-
-def load_mic_positions() -> np.ndarray:
-    """Load UMA-16 microphone positions from XML geometry file.
-
-    Returns array of shape (16, 3) with [x, y, z] positions in meters.
-    """
-    tree = ElementTree.parse(MIC_GEOMETRY_PATH)
-    positions = []
-    for pos_element in tree.getroot().findall("pos"):
-        positions.append(
-            [
-                float(pos_element.attrib["x"]),
-                float(pos_element.attrib["y"]),
-                float(pos_element.attrib["z"]),
-            ]
-        )
-    return np.array(positions, dtype=np.float64)
 
 
 # ── Chirp generation ────────────────────────────────────────────────────────

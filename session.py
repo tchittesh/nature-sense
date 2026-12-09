@@ -36,7 +36,10 @@ class SessionFiles:
     """Optional beamforming overlay video produced by reprocess.py --visualize."""
 
     beamforming_results: Path = field(init=False, repr=False)
-    """Stacked beamforming heatmaps saved by reprocess.py (NumPy .npy)."""
+    """Calibrated image-space beamforming maps, peaks and settings saved by reprocess.py (NumPy .npz)."""
+
+    annotations: Path = field(init=False, repr=False)
+    """Time–frequency call annotations saved from viewer.py (JSON list of t1, t2, f1, f2, label)."""
 
     def __post_init__(self) -> None:
         self.session_dir = Path(self.session_dir)
@@ -45,7 +48,8 @@ class SessionFiles:
         self.sync = self.session_dir / "sync.csv"
         self.output = self.session_dir / "output.mp4"
         self.visualization = self.session_dir / "visualization.mp4"
-        self.beamforming_results = self.session_dir / "beamforming_results.npy"
+        self.beamforming_results = self.session_dir / "beamforming_results.npz"
+        self.annotations = self.session_dir / "annotations.json"
 
     @property
     def name(self) -> str:

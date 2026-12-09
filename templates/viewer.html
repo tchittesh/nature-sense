@@ -116,6 +116,17 @@
     }
     #bf-canvas { display: block; width: 100%; }
     #bf-info { color: var(--muted); font-size: 11px; line-height: 1.5; }
+    #ann-list { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; min-height: 0; flex: 1; }
+    .ann-item { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border: 1px solid var(--border); border-radius: 3px; cursor: pointer; font-size: 11px; }
+    .ann-item:hover { background: #1f1f1f; }
+    .ann-item.active { border-color: var(--accent); }
+    .ann-swatch { width: 9px; height: 9px; border-radius: 2px; flex-shrink: 0; }
+    .ann-item span.grow { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ann-item button { padding: 0 6px; line-height: 16px; }
+    input[type=text] {
+      background: #222; color: var(--text); border: 1px solid #363636;
+      padding: 4px 6px; border-radius: 3px; font: inherit; width: 56px;
+    }
 
     /* ── Spectrogram ── */
     #spec-section { flex-shrink: 0; }
@@ -136,7 +147,11 @@
     }
     .sel-label { color: var(--muted); }
     .sel-val { color: var(--accent); }
-    #beamform-btn { margin-left: auto; }
+    label[for=ann-label] { margin-left: auto; }
+    input[type=number] {
+      background: #222; color: var(--text); border: 1px solid #363636;
+      padding: 4px 6px; border-radius: 3px; font: inherit; width: 64px;
+    }
   </style>
 </head>
 <body>
@@ -162,8 +177,10 @@
         <canvas id="bf-canvas"></canvas>
       </div>
       <div id="bf-info">
-        Drag a rectangle on the spectrogram to<br>select a time–frequency region,<br>then click Beamform.
+        Drag a rectangle on the spectrogram to<br>select a time–frequency region,<br>beamforming runs automatically.
       </div>
+      <div class="panel-title">Annotations <span id="ann-count"></span></div>
+      <div id="ann-list"></div>
     </div>
 
   </div>
@@ -177,7 +194,16 @@
       <span><span class="sel-val" id="sel-t1">—</span> → <span class="sel-val" id="sel-t2">—</span> s</span>
       <span class="sel-label">f:</span>
       <span><span class="sel-val" id="sel-f1">—</span> → <span class="sel-val" id="sel-f2">—</span> Hz</span>
-      <button id="beamform-btn" class="primary" disabled>Beamform</button>
+      <label class="sel-label" for="method-select">method:</label>
+      <select id="method-select">
+        <option value="das">Delay-and-sum</option>
+        <option value="srp_phat">SRP-PHAT</option>
+      </select>
+      <label class="sel-label" for="distance-input">focus (m):</label>
+      <input id="distance-input" type="number" min="0.2" max="100" step="0.5" value="2">
+      <label class="sel-label" for="ann-label">label:</label>
+      <input id="ann-label" type="text" value="A" maxlength="32">
+      <button id="ann-add-btn" disabled>Add annotation</button>
       <button id="clear-btn">Clear</button>
       <button id="reset-zoom-btn">Reset Zoom</button>
     </div>
@@ -192,7 +218,10 @@ let info    = null;       // {duration_s, freq_max_hz, n_channels, sample_rate}
 let specImg = null;       // HTMLImageElement — full spectrogram PNG
 let view    = null;       // {t1,t2,f1,f2} — visible window in world coords
 let selWorld = null;      // {t1,t2,f1,f2} — current selection (world coords)
-let bfResult = null;      // {heatmap:number[][], rows, cols}
+let bfResult = null;      // {intensity:number[][], rows, cols, image_width, image_height, peak_x, peak_y, peak_value, units, method, distance_m}
+
+let annotations = [];     // [{t1,t2,f1,f2,label}] saved to <session>/annotations.json
+let activeAnnotation = -1;
 
 let isDragging    = false;
 let dragStartWorld = null;  // {t,f} — world coords where drag began
@@ -221,6 +250,12 @@ const overlayCtx = videoOverlay.getContext('2d');
     o.value = o.textContent = s;
     sel.appendChild(o);
   });
+  // Allow deep links such as /?session=2026-04-02_16-47-02
+  const requested = new URLSearchParams(location.search).get('session');
+  if (requested && sessions.includes(requested)) {
+    sel.value = requested;
+    loadSession(requested);
+  }
 })();
 
 document.getElementById('load-btn').addEventListener('click', () => {
@@ -237,6 +272,9 @@ async function loadSession(name) {
   clearBfPanel();
 
   info = await fetchJSON(`/api/session/${name}/info`);
+  annotations = await fetchJSON(`/api/session/${name}/annotations`);
+  activeAnnotation = -1;
+  renderAnnotationList();
   view = { t1: 0, t2: info.duration_s, f1: 0, f2: info.freq_max_hz };
   video.src = `/api/session/${name}/video`;
 
@@ -315,6 +353,20 @@ function drawSpec() {
     }
   }
 
+  // ── Saved annotations ──
+  annotations.forEach((a, i) => {
+    const r = worldToCanvas(a.t1, a.f2, a.t2, a.f1, W, H);
+    if (r.w <= 0 || r.h <= 0) return;
+    const color = labelColor(a.label);
+    specCtx.strokeStyle = color;
+    specCtx.lineWidth = i === activeAnnotation ? 2.5 : 1.5;
+    specCtx.strokeRect(r.x, r.y, r.w, r.h);
+    specCtx.fillStyle = color;
+    specCtx.font = '11px monospace';
+    specCtx.textAlign = 'left';
+    specCtx.fillText(a.label || '?', r.x + 3, Math.max(11, r.y - 3));
+  });
+
   // ── Selection rectangle ──
   if (selWorld) {
     const r = worldToCanvas(selWorld.t1, selWorld.f2, selWorld.t2, selWorld.f1, W, H);
@@ -392,13 +444,16 @@ specCanvas.addEventListener('mouseup', e => {
   if (!selWorld || selWorld.t2 - selWorld.t1 < 0.1 || selWorld.f2 - selWorld.f1 < 50) {
     if (dragStartWorld) video.currentTime = dragStartWorld.t;
     selWorld = null;
-    document.getElementById('beamform-btn').disabled = true;
+    document.getElementById('ann-add-btn').disabled = true;
     updateSelUI();
     return;
   }
 
   updateSelUI();
-  document.getElementById('beamform-btn').disabled = false;
+  document.getElementById('ann-add-btn').disabled = false;
+  activeAnnotation = -1;
+  renderAnnotationList();
+  runBeamform();
 });
 
 specCanvas.addEventListener('mouseleave', () => { isDragging = false; });
@@ -455,50 +510,138 @@ function updateSelUI() {
 
 document.getElementById('clear-btn').addEventListener('click', () => {
   selWorld = null; bfResult = null;
-  document.getElementById('beamform-btn').disabled = true;
+  beamformRequestId++;  // drop any in-flight result
   updateSelUI();
   clearOverlay();
   clearBfPanel();
 });
 
+// ── Annotations ───────────────────────────────────────────────────────────────
+
+const LABEL_COLORS = ['#3df5c0', '#ff6fb5', '#ffd23d', '#6fb6ff', '#ff8a3d', '#b98aff'];
+function labelColor(label) {
+  let h = 0;
+  for (const ch of (label || '')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return LABEL_COLORS[h % LABEL_COLORS.length];
+}
+
+async function saveAnnotations() {
+  annotations = await fetchJSON(`/api/session/${session}/annotations`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(annotations),
+  });
+  renderAnnotationList();
+}
+
+function renderAnnotationList() {
+  const list = document.getElementById('ann-list');
+  document.getElementById('ann-count').textContent = annotations.length ? `(${annotations.length})` : '';
+  list.innerHTML = '';
+  annotations.forEach((a, i) => {
+    const row = document.createElement('div');
+    row.className = 'ann-item' + (i === activeAnnotation ? ' active' : '');
+    const swatch = document.createElement('span');
+    swatch.className = 'ann-swatch';
+    swatch.style.background = labelColor(a.label);
+    const text = document.createElement('span');
+    text.className = 'grow';
+    text.textContent = `${a.label || '?'}  ${a.t1.toFixed(2)}–${a.t2.toFixed(2)}s  ${Math.round(a.f1)}–${Math.round(a.f2)}Hz`;
+    const del = document.createElement('button');
+    del.textContent = '×';
+    del.title = 'Delete annotation';
+    del.addEventListener('click', async e => {
+      e.stopPropagation();
+      annotations.splice(i, 1);
+      activeAnnotation = -1;
+      await saveAnnotations();
+    });
+    row.append(swatch, text, del);
+    row.addEventListener('click', () => {
+      activeAnnotation = i;
+      selWorld = { t1: a.t1, t2: a.t2, f1: a.f1, f2: a.f2 };
+      document.getElementById('ann-label').value = a.label;
+      document.getElementById('ann-add-btn').disabled = true;
+      video.currentTime = a.t1;
+      updateSelUI();
+      renderAnnotationList();
+      runBeamform();
+    });
+    list.appendChild(row);
+  });
+}
+
+document.getElementById('ann-add-btn').addEventListener('click', async () => {
+  if (!selWorld || !session) return;
+  annotations.push({ ...selWorld, label: document.getElementById('ann-label').value.trim() });
+  selWorld = null;
+  document.getElementById('ann-add-btn').disabled = true;
+  updateSelUI();
+  await saveAnnotations();
+  setStatus(`Saved ${annotations.length} annotation(s) to ${session}/annotations.json`);
+});
+
 // ── Beamforming ───────────────────────────────────────────────────────────────
 
-document.getElementById('beamform-btn').addEventListener('click', async () => {
+// Runs automatically when a selection is made, an annotation is picked, or the
+// method / focus distance changes. Only the latest request's result is drawn.
+let beamformRequestId = 0;
+
+async function runBeamform() {
   if (!selWorld || !session) return;
-  const btn = document.getElementById('beamform-btn');
-  btn.disabled = true;
-  btn.textContent = 'Computing…';
+  const requestId = ++beamformRequestId;
+  const selection = { ...selWorld };
   setStatus(`Beamforming  t=${selWorld.t1.toFixed(1)}–${selWorld.t2.toFixed(1)}s  f=${Math.round(selWorld.f1)}–${Math.round(selWorld.f2)}Hz…`);
 
   try {
     const data = await fetchJSON(`/api/session/${session}/beamform`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(selWorld),
+      body: JSON.stringify({
+        ...selection,
+        method: document.getElementById('method-select').value,
+        distance_m: parseFloat(document.getElementById('distance-input').value) || 2,
+      }),
     });
 
+    if (requestId !== beamformRequestId) return;  // superseded by a newer selection
     if (data.error) { setStatus('Error: ' + data.error); return; }
 
     bfResult = data;
     drawBfPanel();
     drawVideoOverlay();
-    setStatus(`Beamformed  t=${selWorld.t1.toFixed(1)}–${selWorld.t2.toFixed(1)}s  f=${Math.round(selWorld.f1)}–${Math.round(selWorld.f2)}Hz`);
+    setStatus(`${methodLabel(data.method)}  t=${selection.t1.toFixed(1)}–${selection.t2.toFixed(1)}s  f=${Math.round(selection.f1)}–${Math.round(selection.f2)}Hz  focus ${data.distance_m} m`);
   } catch (err) {
-    setStatus('Beamforming failed: ' + err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Beamform';
+    if (requestId === beamformRequestId) setStatus('Beamforming failed: ' + err.message);
   }
-});
+}
+
+document.getElementById('method-select').addEventListener('change', runBeamform);
+document.getElementById('distance-input').addEventListener('change', runBeamform);
 
 // ── Beamforming panel ─────────────────────────────────────────────────────────
 
-function bfMaxPoint(heatmap, rows, cols) {
-  let maxVal = -Infinity, maxR = 0, maxC = 0;
-  for (let r = 0; r < rows; r++)
-    for (let c = 0; c < cols; c++)
-      if (heatmap[r][c] > maxVal) { maxVal = heatmap[r][c]; maxR = r; maxC = c; }
-  return { maxVal, maxR, maxC };
+function methodLabel(method) {
+  return method === 'srp_phat' ? 'SRP-PHAT' : 'Delay-and-sum';
+}
+
+// Draw the intensity grid (values in [0, 1]) into an offscreen canvas.
+function intensityCanvas(colormap, alphaFn) {
+  const { intensity, rows, cols } = bfResult;
+  const tmp = document.createElement('canvas');
+  tmp.width = cols; tmp.height = rows;
+  const ctx = tmp.getContext('2d');
+  const img = ctx.createImageData(cols, rows);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const v = intensity[r][c];
+      const [R, G, B] = colormap(v);
+      const i = (r * cols + c) * 4;
+      img.data[i] = R; img.data[i+1] = G; img.data[i+2] = B; img.data[i+3] = alphaFn(v);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return tmp;
 }
 
 function drawCrosshair(ctx, cx, cy, radius, armLen, color) {
@@ -515,40 +658,30 @@ function drawCrosshair(ctx, cx, cy, radius, armLen, color) {
 
 function drawBfPanel() {
   if (!bfResult) return;
-  const { heatmap, rows, cols } = bfResult;
+  const { rows, cols, image_width, image_height, peak_x, peak_y, peak_value, units, method, distance_m } = bfResult;
 
   const W = bfCanvas.offsetWidth || 260;
-  const H = Math.round(W * rows / cols);
-  bfCanvas.width = cols;
-  bfCanvas.height = rows;
-  bfCanvas.style.height = H + 'px';
+  bfCanvas.width = W;
+  bfCanvas.height = Math.round(W * image_height / image_width);
+  bfCanvas.style.height = bfCanvas.height + 'px';
+  bfCtx.imageSmoothingEnabled = true;
+  bfCtx.drawImage(intensityCanvas(infernoRgb, () => 255), 0, 0, bfCanvas.width, bfCanvas.height);
 
-  const flat = heatmap.flat();
-  const lo = Math.min(...flat), hi = Math.max(...flat);
-  const range = hi - lo || 1;
+  const scale = bfCanvas.width / image_width;
+  drawCrosshair(bfCtx, peak_x * scale, peak_y * scale, 4, 8, '#3df5c0');
 
-  const img = bfCtx.createImageData(cols, rows);
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const v = (heatmap[r][c] - lo) / range;
-      const [R, G, B] = infernoRgb(v);
-      const i = (r * cols + c) * 4;
-      img.data[i] = R; img.data[i+1] = G; img.data[i+2] = B; img.data[i+3] = 255;
-    }
-  }
-  bfCtx.putImageData(img, 0, 0);
-
-  const { maxVal, maxR, maxC } = bfMaxPoint(heatmap, rows, cols);
-  drawCrosshair(bfCtx, maxC + 0.5, maxR + 0.5, 3, 6, '#3df5c0');
-
+  const peakText = units === 'dB' ? `${peak_value.toFixed(1)} dB` : `${peak_value.toFixed(3)} agreement`;
+  const scaleText = units === 'dB' ? 'colour: 10 dB below peak → peak' : 'colour: 0 → peak agreement';
   bfInfo.innerHTML =
-    `Max: <span style="color:var(--accent)">${maxVal.toFixed(1)} dB</span><br>` +
-    `Grid pos: (${maxC}, ${maxR}) of (${cols}, ${rows})`;
+    `${methodLabel(method)} · focus ${distance_m} m<br>` +
+    `Peak: <span style="color:var(--accent)">${peakText}</span><br>` +
+    `at pixel (${Math.round(peak_x)}, ${Math.round(peak_y)}) of ${image_width}×${image_height}<br>` +
+    `<span style="color:var(--muted)">${scaleText}</span>`;
 }
 
 function clearBfPanel() {
   bfCtx.clearRect(0, 0, bfCanvas.width, bfCanvas.height);
-  bfInfo.innerHTML = 'Drag a rectangle on the spectrogram to<br>select a time–frequency region,<br>then click Beamform.';
+  bfInfo.innerHTML = 'Drag a rectangle on the spectrogram to<br>select a time–frequency region,<br>beamforming runs automatically.';
 }
 
 // ── Video overlay ─────────────────────────────────────────────────────────────
@@ -573,37 +706,16 @@ function videoContentRect() {
 
 function drawVideoOverlay() {
   if (!bfResult) return;
-  const { heatmap, rows, cols } = bfResult;
+  const { image_width, image_height, peak_x, peak_y } = bfResult;
 
-  const flat = heatmap.flat();
-  const lo = Math.min(...flat), hi = Math.max(...flat);
-  const range = hi - lo || 1;
-
-  // Build heatmap at native grid resolution.
-  const tmp = document.createElement('canvas');
-  tmp.width = cols; tmp.height = rows;
-  const ctx = tmp.getContext('2d');
-  const img = ctx.createImageData(cols, rows);
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const v = (heatmap[r][c] - lo) / range;
-      const [R, G, B] = jetRgb(v);
-      const i = (r * cols + c) * 4;
-      img.data[i] = R; img.data[i+1] = G; img.data[i+2] = B;
-      img.data[i+3] = Math.round(v * v * 180);  // alpha ∝ intensity²
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-
+  // The grid is defined in calibration-image pixels and covers the full frame,
+  // so it maps straight onto the displayed video content rectangle.
   const { x, y, w, h } = videoContentRect();
   overlayCtx.clearRect(0, 0, videoOverlay.width, videoOverlay.height);
-  overlayCtx.drawImage(tmp, x, y, w, h);
+  overlayCtx.imageSmoothingEnabled = true;
+  overlayCtx.drawImage(intensityCanvas(jetRgb, v => Math.round(v * v * 180)), x, y, w, h);
 
-  // Crosshair at max point, scaled to video content rect.
-  const { maxR, maxC } = bfMaxPoint(heatmap, rows, cols);
-  const cx = x + (maxC / cols) * w;
-  const cy = y + (maxR / rows) * h;
-  drawCrosshair(overlayCtx, cx, cy, 10, 18, '#3df5c0');
+  drawCrosshair(overlayCtx, x + peak_x / image_width * w, y + peak_y / image_height * h, 10, 18, '#3df5c0');
 }
 
 function clearOverlay() {
