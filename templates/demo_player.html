@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Localizing sheep bleats with a microphone array</title>
+<style>
+  :root {
+    --bg: #0e1114;
+    --panel: #161a1f;
+    --border: #2a3038;
+    --text: #eef0f2;
+    --muted: #98a1ab;
+    --font: "Helvetica Neue", Helvetica, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); }
+  .player { max-width: 1400px; margin: 0 auto; padding: 24px 24px 32px; }
+
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
+  header h1 { margin: 0 0 6px; font-size: 24px; font-weight: 700; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
+  #timecode { margin-left: auto; font-family: var(--mono); font-size: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  .stage-row { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; margin-top: 18px; }
+  .stage { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: 8px; overflow: hidden; }
+  .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .crops { display: grid; grid-template-rows: 1fr 1fr; gap: 14px; min-height: 0; }
+  .crop { position: relative; background: #000; border-radius: 8px; overflow: hidden; box-shadow: inset 0 0 0 1px var(--border); min-height: 0; }
+  .crop canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .crop::after { content: ""; position: absolute; inset: 0; border-radius: 8px; box-shadow: inset 0 0 0 3px var(--c); opacity: 0; transition: opacity 120ms; pointer-events: none; }
+  .crop.active::after { opacity: 1; }
+  .chips { position: absolute; top: 10px; left: 10px; display: flex; gap: 6px; z-index: 1; }
+  .chip { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; padding: 4px 9px; border-radius: 999px; background: var(--c); color: #111; }
+  .chip.calling { background: rgba(14, 17, 20, 0.85); color: var(--c); display: none; }
+  .crop.active .chip.calling { display: inline-block; }
+
+  .legend { margin-top: 10px; color: var(--muted); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
+
+  .controls { display: flex; align-items: center; gap: 16px; margin-top: 16px; flex-wrap: wrap; }
+  .play { width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--text); color: var(--bg); cursor: pointer; display: grid; place-items: center; }
+  .play svg { width: 16px; height: 16px; fill: currentColor; }
+  .toggles { display: flex; gap: 14px; color: var(--muted); font-size: 13px; }
+  .toggles label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .toggles input { accent-color: #cfd4da; }
+
+  /* ?embed: inside a blog post's iframe; the post supplies the title and explanation. */
+  body.embed { background: transparent; overflow: hidden; }
+  body.embed .player { padding: 0; max-width: none; }
+  body.embed header, body.embed .note { display: none; }
+  body.embed .stage-row { margin-top: 0; }
+
+  .spectro { position: relative; height: 210px; margin-top: 14px; cursor: pointer; touch-action: none; }
+  .spectro canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .note { margin-top: 12px; color: var(--muted); font-size: 12.5px; line-height: 1.5; max-width: 980px; }
+
+  @media (max-width: 600px) {
+    .stage-row { grid-template-columns: 1fr; }
+    .crops { grid-template-rows: none; grid-template-columns: 1fr 1fr; }
+    .crop { aspect-ratio: 16 / 9; }
+  }
+</style>
+</head>
+<body>
+<div class="player">
+  <header>
+    <div>
+      <h1>Localizing sheep bleats with a microphone array</h1>
+      <p>A 16-microphone array next to the camera. Each bleat is beamformed with SRP-PHAT and projected into the
+        image through the camera and mic↔camera calibration.</p>
+    </div>
+  </header>
+
+  <div class="stage-row">
+    <div class="stage">
+      <video id="video" src="clip.mp4" preload="auto" playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <div class="crops" id="crops"></div>
+  </div>
+
+  <div class="legend">
+    <span>Shaded: SRP-PHAT map</span>
+    <span>Outline: half-power contour</span>
+    <span><i style="background:#fff"></i>Peak</span>
+    <span>Brackets: area shown in the zoomed panels</span>
+  </div>
+
+  <div class="controls">
+    <button class="play" id="play" aria-label="Play">
+      <svg id="play-icon" viewBox="0 0 16 16"><path d="M3 1.5v13l11-6.5z"/></svg>
+    </button>
+    <div class="toggles">
+      <label><input type="checkbox" id="show-heatmap" checked>Heatmap</label>
+      <label><input type="checkbox" id="show-contour" checked>Contours</label>
+      <label><input type="checkbox" id="show-boxes" checked>Crop boxes</label>
+    </div>
+    <div id="timecode">0.00 s</div>
+  </div>
+
+  <div class="spectro" id="spectro"><canvas id="spectro-canvas"></canvas></div>
+
+  <p class="note" id="note"></p>
+</div>
+
+<script>
+const DATA = /*__PLAYER_DATA__*/null;
+const EMBED = new URLSearchParams(location.search).has('embed');
+if (EMBED) {
+  document.body.classList.add('embed');
+  // Report the content height so the host page can size the iframe.
+  const reportHeight = () => parent.postMessage({ type: 'demo-player-height', height: Math.ceil(document.querySelector('.player').getBoundingClientRect().height) }, '*');
+  new ResizeObserver(reportHeight).observe(document.body);
+}
+
+const $ = (id) => document.getElementById(id);
+const video = $('video');
+const overlay = $('overlay');
+const spectroCanvas = $('spectro-canvas');
+const IMAGE_W = DATA.image.width, IMAGE_H = DATA.image.height;
+const GRID = DATA.grid;
+const SETTINGS = DATA.settings;
+const COLORS = Object.fromEntries(DATA.labels.map((l) => [l.label, l.color]));
+const CROP_LABELS = DATA.labels.slice(0, 2).map((l) => l.label);
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const hexToRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+
+// Decode the 10 Hz maps (uint8 base64, rows × cols) once.
+for (const method of Object.values(DATA.methods)) {
+  for (const call of method.calls) {
+    call.times = call.samples.map((s) => s.t);
+    for (const sample of call.samples) {
+      const bytes = atob(sample.grid);
+      const values = new Float32Array(bytes.length);
+      for (let i = 0; i < bytes.length; i++) values[i] = bytes.charCodeAt(i) / 255;
+      sample.values = values;
+    }
+  }
+}
+
+let methodKey = 'band';
+const show = { heatmap: true, contour: true, boxes: true };
+let displayedMediaTime = null;
+
+function audioTime() {
+  const mediaTime = (!video.paused && displayedMediaTime !== null) ? displayedMediaTime : video.currentTime;
+  return DATA.start_s + mediaTime;
+}
+
+// Linear interpolation between the two 10 Hz samples around t (mirrors make_demo_video.py).
+function frameMap(call, t) {
+  if (!call.samples.length || t < call.t1 || t > call.t2) return null;
+  const times = call.times;
+  let after = times.findIndex((x) => x >= t);
+  if (after === -1) after = times.length - 1;
+  const before = Math.max(after - 1, 0);
+  const first = call.samples[before], second = call.samples[after];
+  const weight = after === before ? 0 : clamp((t - first.t) / (second.t - first.t), 0, 1);
+  const values = new Float32Array(first.values.length);
+  for (let i = 0; i < values.length; i++) values[i] = (1 - weight) * first.values[i] + weight * second.values[i];
+  return {
+    label: call.label,
+    values,
+    peak: [(1 - weight) * first.peak[0] + weight * second.peak[0], (1 - weight) * first.peak[1] + weight * second.peak[1]],
+    agreement: (1 - weight) * first.agreement + weight * second.agreement,
+    strength: clamp(Math.min(t - call.t1, call.t2 - t) / SETTINGS.fade_s, 0, 1),
+  };
+}
+
+function trackCenter(label, t) {
+  const track = DATA.methods[methodKey].tracks[label];
+  const position = (t - track.t0) * track.fps;
+  const i = clamp(Math.floor(position), 0, track.x.length - 1);
+  const j = Math.min(i + 1, track.x.length - 1);
+  const w = clamp(position - i, 0, 1);
+  return [track.x[i] * (1 - w) + track.x[j] * w, track.y[i] * (1 - w) + track.y[j] * w];
+}
+
+// Crop of DATA.crop.width image pixels, with the panel's aspect ratio, kept inside the frame.
+function cropRect(center, aspect) {
+  const width = DATA.crop.width, height = width / aspect;
+  const x0 = clamp(center[0] - width / 2, 0, IMAGE_W - width);
+  const y0 = clamp(center[1] - height / 2, 0, IMAGE_H - height);
+  return [x0, y0, width, height];
+}
+
+function fitCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(rect.width * dpr)), height = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+  return { width, height, dpr };
+}
+
+// Marching squares at `level` on a rows × cols grid; returns segments in grid coordinates.
+function contourSegments(values, rows, cols, level) {
+  const segments = [];
+  const at = (r, c) => values[r * cols + c];
+  const t = (p, q) => (level - p) / (q - p);
+  for (let r = 0; r < rows - 1; r++) {
+    for (let c = 0; c < cols - 1; c++) {
+      const tl = at(r, c), tr = at(r, c + 1), bl = at(r + 1, c), br = at(r + 1, c + 1);
+      const index = (tl >= level ? 8 : 0) | (tr >= level ? 4 : 0) | (br >= level ? 2 : 0) | (bl >= level ? 1 : 0);
+      if (index === 0 || index === 15) continue;
+      const top = [c + t(tl, tr), r], right = [c + 1, r + t(tr, br)];
+      const bottom = [c + t(bl, br), r + 1], left = [c, r + t(tl, bl)];
+      switch (index) {
+        case 1: case 14: segments.push([left, bottom]); break;
+        case 2: case 13: segments.push([bottom, right]); break;
+        case 3: case 12: segments.push([left, right]); break;
+        case 4: case 11: segments.push([top, right]); break;
+        case 5: segments.push([top, right], [left, bottom]); break;
+        case 6: case 9: segments.push([top, bottom]); break;
+        case 7: case 8: segments.push([left, top]); break;
+        case 10: segments.push([left, top], [bottom, right]); break;
+      }
+    }
+  }
+  return segments;
+}
+
+function drawPeak(ctx, x, y, color, radius, dpr) {
+  ctx.beginPath(); ctx.arc(x, y, (radius + 2) * dpr, 0, 2 * Math.PI); ctx.fillStyle = 'rgba(14,17,20,0.9)'; ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, radius * dpr, 0, 2 * Math.PI); ctx.fillStyle = '#fff'; ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y, Math.max(radius - 3, 2) * dpr, 0, 2 * Math.PI); ctx.fillStyle = color; ctx.fill();
+}
+
+function drawChip(ctx, x, y, text, color, dpr) {
+  ctx.font = `700 ${11 * dpr}px ${getComputedStyle(document.body).fontFamily}`;
+  const padX = 7 * dpr, height = 18 * dpr;
+  const width = ctx.measureText(text).width + 2 * padX;
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.roundRect(x, y, width, height, height / 2); ctx.fill();
+  ctx.fillStyle = '#111'; ctx.textBaseline = 'middle'; ctx.fillText(text, x + padX, y + height / 2 + 0.5 * dpr);
+}
+
+const heatCanvas = document.createElement('canvas');
+heatCanvas.width = GRID.cols; heatCanvas.height = GRID.rows;
+const heatCtx = heatCanvas.getContext('2d');
+const heatImage = heatCtx.createImageData(GRID.cols, GRID.rows);
+
+function drawOverlay(t, frameMaps) {
+  const { width, height, dpr } = fitCanvas(overlay);
+  const ctx = overlay.getContext('2d');
+  ctx.clearRect(0, 0, width, height);
+  const sx = width / IMAGE_W, sy = height / IMAGE_H;
+
+  for (const fm of frameMaps) {
+    const [r, g, b] = hexToRgb(COLORS[fm.label]);
+    if (show.heatmap) {
+      const pixels = heatImage.data, maxAlpha = SETTINGS.heatmap_max_alpha * fm.strength * 255;
+      for (let i = 0; i < fm.values.length; i++) {
+        const v = fm.values[i];
+        pixels[4 * i] = r; pixels[4 * i + 1] = g; pixels[4 * i + 2] = b; pixels[4 * i + 3] = maxAlpha * v * v * v;
+      }
+      heatCtx.putImageData(heatImage, 0, 0);
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(heatCanvas, 0, 0, GRID.cols * GRID.step_px * sx, GRID.rows * GRID.step_px * sy);
+    }
+    if (show.contour && fm.strength > 0.3) {
+      ctx.save();
+      ctx.strokeStyle = COLORS[fm.label]; ctx.lineWidth = 2 * dpr; ctx.globalAlpha = fm.strength; ctx.lineCap = 'round';
+      ctx.beginPath();
+      const toX = (gx) => (GRID.step_px / 2 + gx * GRID.step_px) * sx;
+      const toY = (gy) => (GRID.step_px / 2 + gy * GRID.step_px) * sy;
+      for (const [p, q] of contourSegments(fm.values, GRID.rows, GRID.cols, 0.5)) {
+        ctx.moveTo(toX(p[0]), toY(p[1])); ctx.lineTo(toX(q[0]), toY(q[1]));
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  if (show.boxes) {
+    const active = new Set(frameMaps.map((m) => m.label));
+    document.querySelectorAll('.crop').forEach((panel) => {
+      const label = panel.dataset.label;
+      const rect = panel.getBoundingClientRect();
+      const [x0, y0, cw, ch] = cropRect(trackCenter(label, t), rect.width / rect.height);
+      const x = x0 * sx, y = y0 * sy, w = cw * sx, h = ch * sy;
+      const color = COLORS[label];
+      ctx.strokeStyle = color; ctx.globalAlpha = 0.6; ctx.lineWidth = 1 * dpr; ctx.strokeRect(x, y, w, h);
+      ctx.globalAlpha = 1; ctx.lineWidth = (active.has(label) ? 3 : 2) * dpr;
+      const length = Math.min(w, h) / 5;
+      ctx.beginPath();
+      for (const [cx, cy, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
+        ctx.moveTo(cx + dx * length, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy + dy * length);
+      }
+      ctx.stroke();
+      drawChip(ctx, x + 6 * dpr, y + 6 * dpr, label, color, dpr);
+    });
+  }
+
+  for (const fm of frameMaps) {
+    if (fm.agreement >= SETTINGS.min_agreement) drawPeak(ctx, fm.peak[0] * sx, fm.peak[1] * sy, COLORS[fm.label], 6, dpr);
+  }
+}
+
+function drawCrops(t, frameMaps) {
+  const active = new Set(frameMaps.map((m) => m.label));
+  document.querySelectorAll('.crop').forEach((panel) => {
+    const label = panel.dataset.label;
+    const canvas = panel.querySelector('canvas');
+    const { width, height, dpr } = fitCanvas(canvas);
+    const ctx = canvas.getContext('2d');
+    const [x0, y0, cw, ch] = cropRect(trackCenter(label, t), width / height);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    if (video.readyState >= 2) ctx.drawImage(video, x0, y0, cw, ch, 0, 0, width, height);
+    for (const fm of frameMaps) {
+      if (fm.label !== label || fm.agreement < SETTINGS.min_agreement) continue;
+      const px = (fm.peak[0] - x0) / cw * width, py = (fm.peak[1] - y0) / ch * height;
+      if (px >= 0 && px < width && py >= 0 && py < height) drawPeak(ctx, px, py, COLORS[label], 9, dpr);
+    }
+    panel.classList.toggle('active', active.has(label));
+  });
+}
+
+const spectroImage = new Image();
+spectroImage.src = DATA.spectrogram.png;
+spectroImage.onload = () => render();
+
+function spectroGeometry() {
+  const { width, height, dpr } = fitCanvas(spectroCanvas);
+  const left = 34 * dpr, bottom = 22 * dpr;
+  return { width, height, dpr, left, plotWidth: width - left, plotHeight: height - bottom };
+}
+
+function drawSpectrogram(t) {
+  const { width, height, dpr, left, plotWidth, plotHeight } = spectroGeometry();
+  const ctx = spectroCanvas.getContext('2d');
+  ctx.clearRect(0, 0, width, height);
+  const span = DATA.end_s - DATA.start_s, maxHz = DATA.spectrogram.max_hz;
+  const toX = (time) => left + (time - DATA.start_s) / span * plotWidth;
+  const toY = (hz) => (1 - Math.min(hz, maxHz) / maxHz) * plotHeight;
+  const font = getComputedStyle(document.body).fontFamily;
+
+  ctx.imageSmoothingEnabled = true;
+  if (spectroImage.complete) ctx.drawImage(spectroImage, left, 0, plotWidth, plotHeight);
+
+  const method = DATA.methods[methodKey];
+  const [low, high] = method.calls[0].bins.split('–').map((s) => parseFloat(s) * 1000);
+  ctx.save(); ctx.setLineDash([6 * dpr, 6 * dpr]); ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 1 * dpr;
+  for (const hz of [low, high]) { ctx.beginPath(); ctx.moveTo(left, toY(hz)); ctx.lineTo(width, toY(hz)); ctx.stroke(); }
+  ctx.restore();
+
+  for (const call of method.calls) {
+    const isActive = t >= call.t1 && t <= call.t2;
+    const x = toX(call.t1), y = toY(call.f2), w = toX(call.t2) - x, h = toY(call.f1) - y;
+    ctx.strokeStyle = COLORS[call.label]; ctx.lineWidth = (isActive ? 3 : 1.25) * dpr; ctx.strokeRect(x, y, w, h);
+    drawChip(ctx, x + 4 * dpr, Math.max(y + 4 * dpr, 2 * dpr), call.label, COLORS[call.label], dpr);
+  }
+
+  const playheadX = toX(t);
+  ctx.fillStyle = 'rgba(14,17,20,0.5)';
+  ctx.fillRect(playheadX, 0, width - playheadX, plotHeight);
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2 * dpr;
+  ctx.beginPath(); ctx.moveTo(playheadX, 0); ctx.lineTo(playheadX, plotHeight); ctx.stroke();
+
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--muted');
+  ctx.font = `${11 * dpr}px ${font}`;
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
+  for (let khz = 0; khz <= maxHz / 1000; khz += 2) ctx.fillText(`${khz}k`, left - 6 * dpr, clamp(toY(khz * 1000), 7 * dpr, plotHeight - 4 * dpr));
+  ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+  for (let second = Math.ceil(DATA.start_s); second <= Math.floor(DATA.end_s); second++) {
+    const x = toX(second);
+    ctx.fillRect(x, plotHeight, 1 * dpr, 4 * dpr);
+    ctx.fillText(`${second} s`, clamp(x, left + 14 * dpr, width - 14 * dpr), plotHeight + 6 * dpr);
+  }
+}
+
+function render() {
+  const t = audioTime();
+  const method = DATA.methods[methodKey];
+  const frameMaps = method.calls.map((call) => frameMap(call, t)).filter(Boolean);
+  drawOverlay(t, frameMaps);
+  drawCrops(t, frameMaps);
+  drawSpectrogram(t);
+  $('timecode').textContent = `${t.toFixed(2)} s`;
+}
+
+function loop() { render(); requestAnimationFrame(loop); }
+
+// UI setup.
+for (const label of CROP_LABELS) {
+  const panel = document.createElement('div');
+  panel.className = 'crop'; panel.dataset.label = label; panel.style.setProperty('--c', COLORS[label]);
+  panel.innerHTML = `<canvas></canvas><div class="chips"><span class="chip">Sheep ${label}</span><span class="chip calling">Calling</span></div>`;
+  $('crops').appendChild(panel);
+}
+
+
+for (const key of ['heatmap', 'contour', 'boxes']) {
+  $(`show-${key === 'contour' ? 'contour' : key}`).addEventListener('change', (e) => { show[key] = e.target.checked; });
+}
+
+const playIcon = $('play-icon');
+function updatePlayIcon() {
+  playIcon.innerHTML = video.paused ? '<path d="M3 1.5v13l11-6.5z"/>' : '<path d="M3 1.5h3.5v13H3zM9.5 1.5H13v13H9.5z"/>';
+  $('play').setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
+}
+$('play').addEventListener('click', () => (video.paused ? video.play() : video.pause()));
+video.addEventListener('play', updatePlayIcon);
+video.addEventListener('pause', updatePlayIcon);
+video.addEventListener('ended', updatePlayIcon);
+video.addEventListener('click', () => (video.paused ? video.play() : video.pause()));
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' && e.target === document.body) { e.preventDefault(); video.paused ? video.play() : video.pause(); }
+  if (e.code === 'ArrowLeft') video.currentTime = Math.max(0, video.currentTime - 1 / 30);
+  if (e.code === 'ArrowRight') video.currentTime = Math.min(video.duration || 0, video.currentTime + 1 / 30);
+});
+
+// Click or drag on the spectrogram to seek.
+function seekFromPointer(event) {
+  const rect = spectroCanvas.getBoundingClientRect();
+  const left = 34, plotWidth = rect.width - left;
+  const fraction = clamp((event.clientX - rect.left - left) / plotWidth, 0, 1);
+  video.currentTime = fraction * (DATA.end_s - DATA.start_s);
+}
+const spectro = $('spectro');
+spectro.addEventListener('pointerdown', (e) => { spectro.setPointerCapture(e.pointerId); seekFromPointer(e); });
+spectro.addEventListener('pointermove', (e) => { if (e.buttons) seekFromPointer(e); });
+
+// Use the exact presented frame time while playing, where supported.
+if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
+  const onFrame = (_now, metadata) => { displayedMediaTime = metadata.mediaTime; video.requestVideoFrameCallback(onFrame); };
+  video.requestVideoFrameCallback(onFrame);
+}
+video.addEventListener('seeked', () => { displayedMediaTime = null; });
+
+$('note').textContent =
+  `Session ${DATA.session}, ${DATA.start_s}–${DATA.end_s} s. Bleats were annotated by hand (A, B = two sheep). ` +
+  `Maps are computed every ${1 / SETTINGS.rate_hz} s from ${SETTINGS.window_s} s windows on a ${GRID.cols}×${GRID.rows} ` +
+  `grid of camera pixels, back-projected with the camera intrinsics, placed ${SETTINGS.focus_distance_m} m out, and moved ` +
+  `into the mic array’s frame with the chirp-calibrated mic↔camera extrinsic. The zoomed panels follow each sheep’s ` +
+  `smoothed SRP-PHAT peak.`;
+
+loop();
+</script>
+</body>
+</html>

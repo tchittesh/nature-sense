@@ -11,3 +11,4 @@ tqdm==4.67.1
 modal==1.4.1
 biodenoising==0.3.3
 prek==0.3.9
+pillow==12.1.0
